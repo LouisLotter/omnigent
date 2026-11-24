@@ -8,7 +8,11 @@ import type { Host } from "@/hooks/useHosts";
 const authenticatedFetchMock = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: authenticatedFetchMock }));
 
-import { installedHarnesses, useHarnessInventory } from "./useHarnessInventory";
+import {
+  INVENTORY_HARNESSES,
+  installedHarnesses,
+  useHarnessInventory,
+} from "./useHarnessInventory";
 
 const HOST: Host = {
   host_id: "host_1",
@@ -22,6 +26,8 @@ const HOST: Host = {
   },
   gateway_inference: { "claude-native": true },
 };
+
+const PI_ONLY = ["pi"] as const;
 
 type Routes = Record<string, unknown | number>;
 
@@ -55,6 +61,16 @@ describe("installedHarnesses", () => {
     expect(
       installedHarnesses({ ...HOST, configured_harnesses: { "codex-native": false } }),
     ).toEqual(["codex"]);
+  });
+
+  it("checks only the requested families", () => {
+    const host = {
+      ...HOST,
+      configured_harnesses: { ...HOST.configured_harnesses, "pi-native": true },
+    };
+    expect(installedHarnesses(host)).toEqual(["claude", "codex"]);
+    expect(installedHarnesses(host, INVENTORY_HARNESSES)).toEqual(["claude", "codex", "pi"]);
+    expect(installedHarnesses({ ...HOST, configured_harnesses: null }, ["pi"])).toEqual(["pi"]);
   });
 
   it("probes every harness when an older host doesn't report readiness", () => {
@@ -105,7 +121,7 @@ describe("useHarnessInventory", () => {
     expect(result.current.unavailable).toEqual([]);
     expect(result.current.isEmpty).toBe(false);
     expect(result.current.context).toEqual({
-      credentials: [{ harness: "claude", source: "Databricks AI Gateway" }],
+      credentials: [{ harness: "claude", source: "Databricks Unity Gateway" }],
       skills: [
         { id: "claude:review", name: "review", harness: "claude", description: "" },
         { id: "codex:fix", name: "fix", harness: "codex", description: "" },
@@ -128,6 +144,41 @@ describe("useHarnessInventory", () => {
     });
   });
 
+  it("lists Pi's skills and MCP servers only when asked for the Pi family", async () => {
+    const host: Host = { ...HOST, configured_harnesses: { "pi-native": true } };
+    serve({
+      "skills:pi-native:~": { skills: [{ name: "plan", description: "" }] },
+      "/v1/hosts/host_1/mcp-servers": {
+        mcp_servers: [
+          { name: "github", harness: "claude", transport: "stdio", scope: "user" },
+          {
+            name: "wiki",
+            harness: "pi",
+            transport: "http",
+            scope: "user",
+            url_host: "wiki.example.com",
+          },
+        ],
+      },
+    });
+
+    const pi = renderHook(() => useHarnessInventory(host, { families: PI_ONLY }), {
+      wrapper,
+    });
+    await waitFor(() => expect(pi.result.current.status).toBe("ready"));
+    expect(pi.result.current.context).toEqual({
+      credentials: [{ harness: "pi", source: "Signed in" }],
+      skills: [{ id: "pi:plan", name: "plan", harness: "pi", description: "" }],
+      mcps: [{ id: "pi:wiki", name: "wiki", harness: "pi", detail: "wiki.example.com" }],
+      plugins: [],
+    });
+
+    // Onboarding import keeps to the brand families, so Pi's rows stay out of it.
+    const brand = renderHook(() => useHarnessInventory(host), { wrapper });
+    await waitFor(() => expect(brand.result.current.status).toBe("ready"));
+    expect(brand.result.current.isEmpty).toBe(true);
+  });
+
   it("says Signed in when the login source is unknown", async () => {
     serve({
       "/v1/hosts/host_1/plugins": 501,
@@ -147,21 +198,25 @@ describe("useHarnessInventory", () => {
     expect(result.current.isEmpty).toBe(true);
   });
 
-  it("keeps skills when the MCP route fails, e.g. on an older host", async () => {
-    serve({
-      "/v1/hosts/host_1/plugins": 501,
-      "skills:claude-native:~": { skills: [{ name: "review", description: "" }] },
-      "skills:codex-native:~": 502,
-      "/v1/hosts/host_1/mcp-servers": 501,
-    });
-    const { result } = renderHook(
-      () => useHarnessInventory(HOST, { includePluginMetadata: true }),
-      { wrapper },
-    );
-    await waitFor(() => expect(result.current.status).toBe("ready"));
-    expect(result.current.unavailable).toEqual(["mcps", "skills", "plugins"]);
-    expect(result.current.context.skills.map((skill) => skill.name)).toEqual(["review"]);
-  });
+  it.each([404, 409, 501, 502])(
+    "keeps skills and identifies unsupported MCP inventory (%s)",
+    async (status) => {
+      serve({
+        "/v1/hosts/host_1/plugins": 501,
+        "skills:claude-native:~": { skills: [{ name: "review", description: "" }] },
+        "skills:codex-native:~": 502,
+        "/v1/hosts/host_1/mcp-servers": status,
+      });
+      const { result } = renderHook(
+        () => useHarnessInventory(HOST, { includePluginMetadata: true }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.status).toBe("ready"));
+      expect(result.current.unavailable).toEqual(["mcps", "skills", "plugins"]);
+      expect(result.current.mcpUnsupported).toBe(status === 501);
+      expect(result.current.context.skills.map((skill) => skill.name)).toEqual(["review"]);
+    },
+  );
 
   it("reports an offline host without requesting anything", () => {
     const { result } = renderHook(() => useHarnessInventory({ ...HOST, status: "offline" }), {
@@ -192,6 +247,9 @@ describe("plugin metadata", () => {
 
   it("uses installed metadata including disabled and hook-only plugins, keeping Codex", async () => {
     const plugin = {
+      id: "plugin-source-id",
+      skill_entries: [{ id: "skill-source-id", name: "hidden" }],
+      mcp_entries: [{ id: "mcp-source-id", name: "docs" }],
       harness: "claude",
       name: "hooks",
       marketplace: "market",
@@ -216,7 +274,7 @@ describe("plugin metadata", () => {
     await waitFor(() => expect(result.current.status).toBe("ready"));
     expect(result.current.context.plugins).toEqual([
       { id: "codex:codex-kit", harness: "codex", name: "codex-kit", skills: ["review"] },
-      { ...plugin, id: "claude:hooks@market" },
+      plugin,
     ]);
   });
 
